@@ -1,106 +1,194 @@
-# MeuInglês data platform
+# MeuInglês Data Platform
 
-Data pipeline behind [MeuInglês](https://meuingles.wellgois.com/), a spoken-English trainer for data engineers.
-Every practice attempt (pronunciation scores per word and phoneme, durations, plan, signup source) becomes data for
-this pipeline. The app lives in the repository root; this folder holds everything downstream of its PostgreSQL database.
+[![CI](https://github.com/wellgois/meuingles-app/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/wellgois/meuingles-app/actions/workflows/ci.yml)
 
-Live output: the [public evolution panel](https://meuingles.wellgois.com/evolucao/) (owner data only).
+[Português](README.pt-BR.md) · [App](https://meuingles.wellgois.com) · [Public progress panel](https://meuingles.wellgois.com/evolucao/) (owner's data only)
 
-## Architecture
+The data pipeline behind [MeuInglês](../README.md), a spoken-English trainer for data professionals: PostgreSQL → pseudonymized Parquet → Delta Lake → dbt.
 
-```mermaid
-flowchart LR
-    app[("App database<br/>PostgreSQL")] -->|read-only snapshot| ext["Extractor<br/>Python + pyarrow"]
-    ext -->|pseudonymized Parquet| up["Uploader<br/>write-only SAS"]
-    up --> landing[("ADLS Gen2<br/>landing, 30-day retention")]
-    landing --> bronze[("Bronze<br/>Delta")]
-    bronze --> silver[("Silver<br/>Delta, MERGE")]
-    silver --> gold["Gold<br/>dbt models"]
-    ext --> panel["Public panel<br/>static HTML, DuckDB"]
-```
+> Personal project with a small user base. The table below separates what runs daily from what is tested only in CI.
 
-## Status
+## 1. Project Overview
+
+Each practice attempt creates scores by word and by phoneme. This pipeline takes that data out of the application database, removes direct identifiers and prepares it for analysis.
 
 | Layer | Status |
 |---|---|
-| Extract + pseudonymize | Scheduled daily (cron, 03:30 Brasília) |
-| Upload to ADLS Gen2 landing | Scheduled daily; lifecycle rule deletes landing files after 30 days |
-| Bronze and silver (Delta, Spark) | Implemented, 8 tests in CI on local Spark. Databricks job not provisioned yet |
-| Gold (dbt) | 6 models and 17 data tests, running on DuckDB in CI. Databricks target prepared, not exercised yet |
-| Orchestration | cron in production. Airflow DAG tested in CI, not deployed |
-| Public panel | Live: static page built daily from the extract |
-| Azure Data Factory | Not provisioned |
+| Extraction and pseudonymization | **Runs daily** (cron) |
+| Upload to ADLS Gen2 landing | **Runs daily** |
+| Public panel | **Live**, rebuilt daily |
+| Bronze and silver (Spark + Delta) | Implemented, tested in CI; not deployed to Databricks |
+| Gold (dbt) | Implemented, tested in CI on DuckDB; Databricks target not used yet |
+| Airflow DAG | Tested in CI, not deployed |
 
-## What each layer does
+## 2. Business Problem
 
-- **Extractor** (`extractor/`): one read-only, consistent snapshot of PostgreSQL per run. Daily partitions (`dt=`) for
-  attempts, words, phonemes and visits; snapshots for users, review items and deleted accounts. Quality checks run
-  before anything is written, and files are replaced atomically. Each run leaves a manifest in `_runs/`.
-- **Uploader** (`extractor/upload.py`): sends only an allow-list of paths (Parquet files and run manifests) with a
-  write-only SAS URL (create/write permissions, HTTPS only, IP-restricted, with an expiry date).
-- **Bronze** (`lake/jobs.py`): copy of landing in Delta. Each run replaces only the partitions of a date window.
-- **Silver** (`lake/silver.py`): typed, deduplicated tables written with an idempotent `MERGE`; local dates in
-  America/Sao_Paulo. Quality gates fail the job instead of letting bad data through.
-- **Gold** (`dbt/`): daily progress per user, hardest phonemes, days to advance a level, signup funnel by
-  source and campaign, weekly retention, and a daily cost model.
-- **Public panel** (`panel/`): static HTML with SVG charts, no JavaScript, built with DuckDB straight from the extract.
+- Which sounds are hardest for Brazilian learners?
+- How long do users take to move up a level?
+- Do they come back in the following weeks?
+- Which channels bring users who actually practice?
+- How much do audio scoring and AI feedback cost per day?
 
-## Design decisions
+Running these queries on the application database would mix analytics with production and expose personal data.
 
-1. **Landing is disposable.** PostgreSQL is the source of truth, so `extract --since` rebuilds it, and a lifecycle
-   rule deletes landing files after 30 days.
-2. **Bronze never does a full reload.** It replaces only the window being ingested (`replaceWhere`), so history
-   survives the landing retention.
-3. **Everything is idempotent and tested that way**: window replace in bronze, `MERGE` on business keys in silver.
-4. **Account deletion reaches the lake.** A PostgreSQL trigger records the user in `deleted_users`; bronze and silver
-   delete everything that belongs to those users (children first) and re-apply it on every run, so reprocessing old
-   files cannot bring a deleted account back.
-5. **Pseudonyms are HMAC-SHA256** with a key held only on the server. Rotating the key breaks linkage, so the whole
-   lake would be rebuilt from PostgreSQL.
-6. **Free text never leaves the database**: no transcripts, LLM feedback, raw JSON, names or e-mails.
-7. **Quality gates stop the pipeline**: extractor checks (formats, ranges, unique keys, orphan rows), silver gates
-   (scores 0-100, levels 1-5, known engines, orphan words and phonemes) and dbt tests.
-8. **dbt runs on DuckDB first.** A free local loop, with expected values computed by hand and checked in CI. Only two
-   macros differ for Spark SQL (`days_between`, `week_start`); the Databricks target is ready.
-9. **Orchestration stays on cron for now.** The VPS also hosts production apps, and the official Airflow Docker Compose
-   file is a quick-start setup. The DAG is tested in CI and runs the pipeline over SSH with a key restricted to a
-   script that accepts only `extract` and `upload`. Airflow is started on demand.
-10. **CI cannot go falsely green.** Jobs that need optional dependencies fail when tests are skipped (`FAIL_ON_SKIP`).
+## 3. Technical Objectives
 
-## Privacy
+1. Extract without changing the application database.
+2. Keep names, e-mails and free text out of the lake.
+3. Make every layer safe to run again.
+4. Carry account deletions through to the lake.
+5. Stop the pipeline when data is invalid.
+6. Test the whole path at no cloud cost.
 
-No audio is stored. The public panel shows the owner's data only, and tests plant another user's data and a `<script>`
-string to prove it never reaches the page. The privacy policy discloses the pseudonymized analytics copy in Azure.
+## 4. Architecture
 
-## Cost control
-
-An Azure budget alert watches the subscription; the gold layer models daily cost (assessed audio and LLM tokens).
-The Databricks workspace is not upgraded yet, to avoid idle spending; the planned job is a single-node job cluster
-that terminates on its own.
-
-## Run it
-
-```bash
-./run_extract.sh        # Postgres -> pseudonymized Parquet (needs the pseudonymization key)
-./run_upload.sh         # Parquet -> ADLS Gen2 landing (needs the write-only SAS URL)
-./run_panel.sh          # public evolution panel (static HTML)
-./run_gold_local.sh     # landing -> bronze -> silver (Spark/Delta) -> DuckDB -> dbt gold, all local
-./run_daily.sh          # what cron runs: extract, upload, panel, failure alert
+```mermaid
+flowchart LR
+  A[(PostgreSQL)] -->|read-only| E[Extractor<br/>Python + pyarrow]
+  E -->|pseudonymized Parquet| U[Uploader]
+  U --> L[(ADLS Gen2<br/>landing)]
+  L -.-> B[(Bronze<br/>Delta)]
+  B -.-> S[(Silver<br/>Delta)]
+  S -.-> G[Gold<br/>dbt]
+  E --> P[Public panel<br/>DuckDB + HTML]
 ```
 
-Tests: `pytest` in this folder (extractor, uploader, panel, orchestration), `tests/lake` (needs Java and Spark),
-`tests/gold` (dbt on DuckDB). CI runs them as separate jobs.
+Solid lines run daily. Dotted lines run locally and in CI.
 
-## Roadmap
+## 5. Technology Stack
 
-1. Upgrade the Databricks workspace, run bronze and silver as a job, register silver in Unity Catalog and run dbt
-   with the Databricks target.
-2. Add Azure Data Factory and compare it with the Airflow DAG using measured results.
-3. Alerting beyond the e-mail on pipeline failure.
+| Layer | Technology |
+|---|---|
+| Source | PostgreSQL 16 |
+| Extraction | Python 3.12, psycopg, pyarrow |
+| Cloud storage | Azure Data Lake Storage Gen2 |
+| Processing | PySpark 3.5, Delta Lake |
+| Modeling | dbt, DuckDB |
+| Orchestration | cron; Airflow DAG tested in CI |
+| Delivery | Docker, GitHub Actions |
 
-## Operação: painel parado (out/2026)
+## 6. Data Flow
 
-- **O que aconteceu:** a última geração bem-sucedida do painel público foi em 04/10/2026 e ele só voltou em 20/10. A imagem Docker `meuingles-gold` tinha sido removida do servidor, e o `docker run` do painel falhava todo dia ao tentar baixá-la de um registro público.
-- **Impacto:** o envio ao lake não foi afetado (`status=ok` em todas as execuções). A falha ficava só no log, sem alerta, e foi percebida numa revisão de operação, não por aviso.
-- **Correção:** `run_panel.sh` agora reconstrói a imagem a partir do `Dockerfile.gold` quando ela não existe; `run_daily.sh` envia um e-mail próprio ("o painel público falhou") quando o painel falha.
-- **Lição:** uma etapa que "não afeta o lake" continua sendo parte do produto. Falha tolerada precisa de alerta, senão vira falha silenciosa.
+1. **Extract.** One read-only, consistent transaction per partition set. Four tables are partitioned by day (`attempts`, `attempt_words`, `attempt_phonemes`, `visits`) and three are snapshots (`users`, `review_items`, `deleted_users`).
+2. **Check and write.** Quality rules run first. Files are then replaced atomically, and each run leaves a JSON manifest.
+3. **Upload.** Only Parquet files and manifests on an allow-list are sent. Landing files expire after 30 days.
+4. **Bronze.** `replaceWhere` rewrites only the date window being loaded.
+5. **Silver.** Rows are typed, deduplicated by business key and written with `MERGE`.
+6. **Gold.** Six dbt models:
+
+| Model | Question it answers |
+|---|---|
+| `gold_user_daily_progress` | How much did each user practice, and how well? |
+| `gold_phoneme_difficulty` | Which sounds have the lowest scores? |
+| `gold_level_progression` | How many days between levels? |
+| `gold_funnel_by_source` | Which channels bring active users? |
+| `gold_weekly_retention` | Who returns in later weeks? |
+| `gold_daily_cost` | What is the estimated daily cost? |
+
+## 7. Repository Structure
+
+```text
+extractor/      extraction, pseudonymization, checks and upload
+lake/           bronze and silver (Spark + Delta), load into DuckDB
+dbt/            gold models, macros and tests
+orchestration/  Airflow DAG and the restricted command script
+panel/          public panel generator
+tests/          extractor, lake, gold, orchestration and panel tests
+run_*.sh        entry points used on the server
+```
+
+## 8. Installation
+
+Requirements: Python 3.12. Java 17 is needed only for Spark.
+
+```bash
+git clone https://github.com/wellgois/meuingles-app
+cd meuingles-app/data-platform
+pip install -r requirements.txt -r requirements-gold.txt pytest
+pip install -r requirements-lake.txt   # Spark and Delta
+```
+
+## 9. Configuration
+
+| Variable | Purpose |
+|---|---|
+| `DATABASE_URL` | Source PostgreSQL |
+| `PSEUDO_KEY` or `PSEUDO_KEY_FILE` | Pseudonymization key, at least 32 characters |
+| `EXTRACT_OUT` | Output folder |
+| `LAKE_SAS_URL` or `LAKE_SAS_FILE` | Write-only URL for the storage container |
+| `LAKE_PREFIX` | Folder in the container (default: `landing`) |
+| `DBT_DUCKDB_PATH` | DuckDB file used by dbt |
+
+Never commit these values.
+
+## 10. Execution
+
+Run each step from `data-platform/`:
+
+```bash
+python -m extractor.run --since 2026-10-01 --out ./out
+python -m extractor.upload --root ./out --dry-run        # lists files, sends nothing
+python -m lake.run --root <lake> --from 2026-10-01 --to 2026-10-31
+python -m lake.load_duckdb --silver <lake>/silver --db ./gold.duckdb
+(cd dbt && DBT_DUCKDB_PATH=../gold.duckdb dbt build --profiles-dir . --target local)
+```
+
+`<lake>` is a folder with the extracted files inside `landing/`. The `run_*.sh` scripts wrap these steps in Docker and use fixed server paths.
+
+## 11. Testing
+
+```bash
+pytest -q tests/gold tests/panel   # no database or Java needed
+pytest -q tests/lake               # needs Java 17; downloads Delta packages
+```
+
+- **Spark and Delta:** 8 tests cover repeated loads, `MERGE`, account deletion and invalid data.
+- **dbt:** 17 data tests, plus Python tests that compare results with values worked out by hand.
+- **Extractor:** integration tests run against PostgreSQL 16 in CI.
+- **Airflow:** tests cover DAG import, task order, retries and allowed commands.
+- CI fails if a test that should run is skipped.
+
+## 12. Data Quality
+
+| Stage | Checks |
+|---|---|
+| Before writing | Scores from 0 to 100, levels from 1 to 5, unique keys, orphan rows, possible e-mails, raw IDs |
+| Silver | Ranges, known scoring engines, negative durations, orphan words and phonemes |
+| Gold | Required and unique fields, funnel order, valid level progression |
+
+A failed check stops the step.
+
+## 13. Security and Privacy
+
+- User and visitor IDs are replaced using HMAC-SHA256. The key stays on the server.
+- Names, e-mails, transcripts and AI feedback are not extracted.
+- Deleting an account removes its rows from bronze and silver, and reloading old files does not bring them back.
+- The upload URL can write but not read, and it has an expiry date.
+- Pseudonymized data is still treated as personal data, so it is not published.
+
+## 14. Results
+
+- Extraction, upload and the public panel run every day.
+- Six gold models and 17 dbt tests pass on DuckDB with synthetic data.
+- Repeated bronze and silver loads do not duplicate rows, as shown by automated tests.
+- The full path runs locally, so development needs no cluster.
+
+Not claimed: large volumes, or a Databricks deployment.
+
+## 15. Challenges
+
+- **The panel stopped for 16 days without an alert (Oct 4–20, 2026).** Its Docker image had been removed from the server. The script now rebuilds the image, and a panel failure sends its own e-mail. Lesson: a failure you tolerate still needs an alert.
+- **A dependency update broke the DuckDB loader.** A newer DuckDB rejects a new command while the previous result is still open. The loader now reads the full result before moving on.
+- **Two SQL engines.** Only two dbt macros differ between DuckDB and Spark SQL, which keeps the models portable.
+- **Cost.** Cron is enough for two daily steps, so Airflow and Databricks stay off until they are needed.
+
+## 16. Future Improvements
+
+- [ ] Run bronze and silver as a Databricks job, with a budget alert.
+- [ ] Run dbt with the Databricks target.
+- [ ] Pin exact dependency versions.
+- [ ] Compare Azure Data Factory with the Airflow DAG using measured results.
+
+---
+
+**Author:** Wellington Gois · [LinkedIn](https://www.linkedin.com/in/wellingtongois) · [GitHub](https://github.com/wellgois)

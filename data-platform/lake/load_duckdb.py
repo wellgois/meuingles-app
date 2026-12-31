@@ -21,7 +21,7 @@ def load(silver_root: str, db_path: str) -> dict:
             con.register("_src", DeltaTable(path).to_pyarrow_table())
             con.execute(f"create or replace table silver.{table} as select * from _src")
             con.unregister("_src")
-            counts[table] = con.execute(f"select count(*) from silver.{table}").fetchone()[0]
+            counts[table] = con.execute(f"select count(*) from silver.{table}").fetchall()[0][0]
         return counts
     finally:
         con.close()
